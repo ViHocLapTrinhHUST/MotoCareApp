@@ -1,0 +1,20 @@
+package com.motocare.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import com.motocare.app.ui.navigation.MotoCareNavHost
+import com.motocare.app.ui.theme.MotoCareTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MotoCareTheme {
+                MotoCareNavHost()
+            }
+        }
+    }
+}
