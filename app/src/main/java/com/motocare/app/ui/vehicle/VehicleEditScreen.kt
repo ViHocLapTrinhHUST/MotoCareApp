@@ -86,11 +86,13 @@ fun VehicleEditScreen(
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                val maxYear = remember { java.time.LocalDate.now().year + 1 }
                 NumberField(
                     value = form.year,
                     onValueChange = { v -> viewModel.update { copy(year = v.take(4)) } },
                     label = "Year",
                     isError = form.showErrors && form.yearError,
+                    supportingText = if (form.showErrors && form.yearError) "Enter 1950–$maxYear" else null,
                     modifier = Modifier.weight(1f),
                 )
                 NumberField(
@@ -99,6 +101,7 @@ fun VehicleEditScreen(
                     label = "Current ODO *",
                     suffix = "km",
                     isError = form.showErrors && form.kmError,
+                    supportingText = if (form.showErrors && form.kmError) "Please enter current km" else null,
                     modifier = Modifier.weight(1.4f),
                 )
             }

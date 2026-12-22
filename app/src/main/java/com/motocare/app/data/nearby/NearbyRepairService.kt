@@ -59,6 +59,7 @@ object RescueHotlines {
 class NearbyRepairService(private val context: Context) {
 
     private val overpassEndpoints = listOf(
+        "https://overpass.openstreetmap.fr/api/interpreter",
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
     )
@@ -127,13 +128,13 @@ class NearbyRepairService(private val context: Context) {
         radiusMeters: Int = 5000,
     ): Result<List<NearbyPlace>> = withContext(Dispatchers.IO) {
         val query = buildString {
-            append("[out:json][timeout:15];(")
+            append("[out:json][timeout:12];(")
             append("nwr[\"shop\"=\"motorcycle_repair\"](around:$radiusMeters,${coords.lat},${coords.lon});")
             append("nwr[\"shop\"=\"motorcycle\"](around:$radiusMeters,${coords.lat},${coords.lon});")
             append("nwr[\"craft\"=\"motorcycle_repair\"](around:$radiusMeters,${coords.lat},${coords.lon});")
             append("nwr[\"shop\"=\"tyres\"](around:$radiusMeters,${coords.lat},${coords.lon});")
             append("nwr[\"amenity\"=\"fuel\"](around:$radiusMeters,${coords.lat},${coords.lon});")
-            append(");out center;")
+            append(");out center 80;")
         }
 
         var lastError: Throwable? = null
@@ -146,16 +147,26 @@ class NearbyRepairService(private val context: Context) {
                 lastError = t
             }
         }
+
+        // Fallback to OpenStreetMap Nominatim bounding-box search if all Overpass mirrors fail
+        try {
+            val fallbackPlaces = searchViaNominatim(coords, radiusMeters)
+            return@withContext Result.success(fallbackPlaces)
+        } catch (t: Throwable) {
+            lastError = t
+        }
+
         Result.failure(lastError ?: IllegalStateException("Unable to connect to map server"))
     }
 
     private fun postOverpass(endpoint: String, query: String): String {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 15_000
+            connectTimeout = 8_000
+            readTimeout = 12_000
             doOutput = true
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "MotoCare-Android/1.0")
         }
         return try {
@@ -165,10 +176,85 @@ class NearbyRepairService(private val context: Context) {
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code from map server")
             }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            if (!text.startsWith("{")) {
+                throw IllegalStateException("Map server returned non-JSON response")
+            }
+            text
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun searchViaNominatim(
+        origin: UserCoordinates,
+        radiusMeters: Int,
+    ): List<NearbyPlace> {
+        val latDelta = radiusMeters / 111_000.0
+        val lonDelta = radiusMeters / (111_000.0 * cos(Math.toRadians(origin.lat)).coerceAtLeast(0.1))
+        val left = origin.lon - lonDelta
+        val right = origin.lon + lonDelta
+        val top = origin.lat + latDelta
+        val bottom = origin.lat - latDelta
+        val viewbox = "$left,$top,$right,$bottom"
+
+        val queries = listOf(
+            "[amenity=fuel]" to PlaceCategory.FUEL,
+            "[shop=motorcycle]" to PlaceCategory.REPAIR,
+            "[shop=motorcycle_repair]" to PlaceCategory.REPAIR,
+            "[shop=tyres]" to PlaceCategory.TYRES,
+        )
+
+        val seen = HashSet<Long>()
+        val results = ArrayList<NearbyPlace>()
+
+        for ((tagQuery, category) in queries) {
+            val encoded = URLEncoder.encode(tagQuery, "UTF-8")
+            val url = "https://nominatim.openstreetmap.org/search?format=jsonv2&q=$encoded&viewbox=$viewbox&bounded=1&limit=15&addressdetails=1"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "MotoCare-Android/1.0")
+            }
+            try {
+                if (conn.responseCode !in 200..299) continue
+                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+                if (!text.startsWith("[")) continue
+                val array = org.json.JSONArray(text)
+                for (i in 0 until array.length()) {
+                    val obj = array.optJSONObject(i) ?: continue
+                    val id = obj.optLong("osm_id", obj.optLong("place_id", 0L))
+                    if (id == 0L || !seen.add(id)) continue
+                    val lat = obj.optString("lat").toDoubleOrNull() ?: continue
+                    val lon = obj.optString("lon").toDoubleOrNull() ?: continue
+                    val dist = haversineMeters(origin.lat, origin.lon, lat, lon)
+                    if (dist > radiusMeters * 1.15) continue
+
+                    val name = obj.optString("name").ifBlank { category.label }
+                    val display = obj.optString("display_name")
+                    val address = display.split(",").drop(1).take(3).joinToString(",") { it.trim() }
+
+                    results.add(
+                        NearbyPlace(
+                            id = id,
+                            name = name,
+                            category = category,
+                            lat = lat,
+                            lon = lon,
+                            distanceMeters = dist,
+                            address = address,
+                            phone = null,
+                            openingHours = null,
+                        )
+                    )
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return results.sortedBy { it.distanceMeters }
     }
 
     private fun parsePlaces(jsonText: String, origin: UserCoordinates): List<NearbyPlace> {
